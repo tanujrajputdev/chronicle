@@ -191,6 +191,7 @@ def parse_session(path):
     cwd = branch = None
     n_user = n_asst = compactions = 0
     out_tok = cache_rd = in_tok = cache_wr = 0
+    after_boundary = False
 
     with open(path, "r", errors="ignore") as fh:
         for line in fh:
@@ -208,10 +209,23 @@ def parse_session(path):
                 branch = o["gitBranch"]
 
             d = _dt(o.get("timestamp"))
-            if o.get("isCompactSummary") or o.get("compactMetadata"):
+            # Claude Code writes one compaction as two lines: a boundary
+            # (compactMetadata) and then the summary (isCompactSummary).
+            # Count the pair once; a summary with no boundary before it
+            # (older transcripts) still counts on its own.
+            if o.get("compactMetadata"):
                 compactions += 1
+                after_boundary = True
                 if d:
                     events.append((d, "compact", None))
+            elif o.get("isCompactSummary"):
+                if not after_boundary:
+                    compactions += 1
+                    if d:
+                        events.append((d, "compact", None))
+                after_boundary = False
+            else:
+                after_boundary = False
 
             msg = o.get("message") or {}
 
@@ -262,6 +276,58 @@ def parse_session(path):
     }
 
 
+def _result_from_parent(path):
+    """Final answer of a subagent as the parent session received it.
+
+    <proj>/<session>/subagents/agent-<id>.jsonl -> <proj>/<session>.jsonl,
+    last line that is a tool result or user message mentioning <id>."""
+    base = os.path.basename(path)
+    if not (base.startswith("agent-") and base.endswith(".jsonl")):
+        return ""
+    aid = base[len("agent-"):-len(".jsonl")]
+    parent = os.path.dirname(os.path.dirname(os.path.abspath(path))) + ".jsonl"
+    if not aid or not os.path.isfile(parent):
+        return ""
+    found = ""
+    try:
+        with open(parent, "r", errors="ignore") as fh:
+            for line in fh:
+                if aid not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if o.get("type") != "user":
+                    continue
+                tur = o.get("toolUseResult")
+                if isinstance(tur, dict) and tur.get("agentId") not in (None, aid):
+                    continue
+                content = (o.get("message") or {}).get("content")
+                parts = []
+                if isinstance(content, str):
+                    parts.append(content)
+                elif isinstance(content, list):
+                    for b in content:
+                        if not isinstance(b, dict):
+                            continue
+                        if b.get("type") == "text":
+                            parts.append(b.get("text") or "")
+                        elif b.get("type") == "tool_result":
+                            c = b.get("content")
+                            if isinstance(c, str):
+                                parts.append(c)
+                            elif isinstance(c, list):
+                                parts.extend(x.get("text") or "" for x in c
+                                             if isinstance(x, dict) and x.get("type") == "text")
+                text = "\n".join(p for p in parts if p).strip()
+                if text:
+                    found = text
+    except OSError:
+        return ""
+    return found
+
+
 def parse_agent(path):
     """Subagent transcript -> prompt, final result, span, cost."""
     prompt = None
@@ -296,6 +362,11 @@ def parse_agent(path):
                 c = msg.get("content")
                 if isinstance(c, list):
                     n_tools += sum(1 for b in c if isinstance(b, dict) and b.get("type") == "tool_use")
+    if not last_text:
+        # The run ended on a tool call, so its answer reached the parent
+        # session instead (the Agent tool's result, or a background task
+        # notification). Read it from there.
+        last_text = _result_from_parent(path)
     return {"prompt": prompt or "", "result": last_text[:MAX_ASST_TEXT],
             "started": first, "ended": last, "n_tools": n_tools, "out_tokens": out_tok,
             "in_tokens": in_tok, "cache_read": cache_rd, "cache_write": cache_wr}
