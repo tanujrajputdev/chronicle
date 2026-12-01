@@ -204,10 +204,16 @@ def fold_descendants(con):
     for r in rows:
         pid = con.execute("SELECT project_id FROM sessions WHERE id=?", (r["id"],)).fetchone()["project_id"]
         roots.setdefault(r["cwd"], pid)
+    # A session started at /, in the home folder, or above it is not a project
+    # root: folding into it would swallow every project on the machine.
+    home = os.path.expanduser("~").rstrip("/")
+    not_root = {"/", home} | {home[:i] for i in range(1, len(home)) if home[i] == "/"}
     merged = {}
     for path, pid in roots.items():
         best, target = -1, None
         for other, opid in roots.items():
+            if other.rstrip("/") in not_root or other == "/":
+                continue
             if other != path and path.startswith(other.rstrip("/") + "/") and len(other) > best:
                 best, target = len(other), opid
         if target and target != pid:
